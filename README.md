@@ -1,4 +1,4 @@
-# fast_bus
+# motioncore-fastbus
 
 A **fast 9-bit RS-485 peer bus** with the bus controller on a **Pico 2 W
 (RP2350)**. Nodes are M33-class MCUs with memory (Pico 2 W now; STM32 U5/H5
@@ -16,7 +16,7 @@ point) and was generalized along three axes:
 3. **Active controller** — the BC originates and routes traffic, not just bridge
    USB; the host link is one message source among others.
 
-See `docs/protocol.md` for the wire spec and the design rationale.
+See [`docs/protocol.md`](docs/protocol.md) for the wire spec and rationale.
 
 ## Why the design is shaped this way
 
@@ -30,8 +30,19 @@ See `docs/protocol.md` for the wire spec and the design rationale.
   - `core/bus_phy.h` — southbound 9-bit RS-485 line (`port/rp2350/phy_pio_rs485.c`).
   - `core/bus_uplink.h` — northbound host link (`port/rp2350/uplink_usb_cdc.c`
     now; an OpenThread bridge later for the Nordic BC).
-- **Lean core.** No s_engine DSL / four-layer commissioning / interlock DSL — the
-  SAMD21 BC was stripped on purpose and we keep it that way.
+- **Full chain-tree engine, two instances.** The SAMD21 ran the *stripped*
+  s_engine M-port because of its 32 KB SRAM. The RP2350's ~520 KB lets the
+  controller run the **full C s_engine** (static fn-index dispatch, so the two
+  instances stay isolated) across both M33 cores:
+  - **core0** — a *message-control* chain: the bus arbiter + USB-dongle/message
+    routing, driving the `bus_*` builtins.
+  - **core1** — the *application* chain that runs on the chip.
+  - The two engines exchange work over a FreeRTOS queue.
+- **Lean otherwise.** No four-layer commissioning / interlock DSL carried over —
+  the SAMD21 BC was stripped on purpose and we keep the surface small.
+
+The portable C core below is the **mechanism** (framing, arbitration, roster, the
+PHY); the chains are the **policy** that drives it via `io_call` builtins.
 
 ## Layout
 
@@ -47,7 +58,7 @@ core/        chip-independent C — builds on RP2350, STM32, or a host
   bus_uplink.h   northbound uplink seam
 port/rp2350/  PIO RS-485 PHY, USB-CDC uplink, board glue            (skeleton)
 app/
-  bus_controller/  ROLE=bus_controller — core0 arbiter / core1 uplink
+  bus_controller/  ROLE=bus_controller — core0 message-control / core1 application
   slave/           ROLE=slave           — node window logic
 reference/samd21/  the stripped SAMD21 bus controller — starting point
 tools/        host build of the codec self-test (no SDK)
@@ -72,20 +83,22 @@ cmake -B build -G Ninja
 cmake --build build           # -> build/bus_controller.uf2, build/slave.uf2
 ```
 
-## Bring-up order (what's next)
+## Construction plan
 
-The core compiles and the codec is host-verified; the hardware-timed pieces are
-staged so each step is bench-checkable:
+The core compiles and the codec is host-verified. The remaining work is staged
+risk-first — the two-instance engine and the PIO PHY are independent foundations,
+so they run in parallel; everything else depends on them.
 
-1. **PIO PHY** (`port/rp2350/phy_pio_rs485.c`) — 9-bit TX/RX state machines, DE
-   side-set, RX DMA→ring, self-echo discard. Loopback DI→RO first, then a
-   transceiver. *This is the gating task.*
-2. **Two-node liveness** — BC `POLL` → node `NO_MESSAGE`; fill the
-   `bus_sched_tick` / `bus_node_task` window loops; confirm round-robin + DEAD
-   detection.
-3. **Peer messaging** — node→node `DATA` in-window; BC observes but does not relay.
-4. **Reliable DATA** — BC ack-table + node ACK/NAK + retransmit.
-5. **USB-CDC uplink** (`uplink_usb_cdc.c`) — port the motioncore libcomm host
-   frame so a Linux/Pi host registers the roster and exchanges messages.
-6. **Bus-progress watchdog** — pet on byte progress only (see protocol §6).
-```
+| # | Step | Verify |
+|---|------|--------|
+| 1 | Vendor the full s_engine; two isolated instances, one per core (static dispatch) | core0/core1 each tick their own chain |
+| 2 | Expose the C core as `bus_*` engine builtins (`io_call`) | host-test builtins against the codec |
+| 3 | **PIO PHY** — 9-bit TX/RX SMs, DE side-set, RX DMA→ring, self-echo (*gating*) | DI→RO loopback, then a transceiver |
+| 4 | Message-control chain — round-robin grant, two-node POLL→NO_MESSAGE, DEAD detect | BC + 1 node liveness |
+| 5 | USB-CDC uplink + libcomm host frame | a host registers the roster + round-trips a message |
+| 6 | Application chain on core1 + the FreeRTOS-queue seam | app chain emits a frame onto the bus |
+| 7 | Peer node→node DATA, reliable-DATA ack-table, bus-progress watchdog | node J gets node K's frame; BC only grants |
+
+## License
+
+[MIT](LICENSE) © 2026 Glenn Edgar
